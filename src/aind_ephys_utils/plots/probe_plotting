@@ -4,6 +4,7 @@ import matplotlib.pyplot as plt
 from matplotlib import cm, colors
 from matplotlib.collections import EllipseCollection
 from matplotlib.lines import Line2D
+from matplotlib.gridspec import GridSpec
 
 
 import warnings
@@ -176,3 +177,155 @@ def plot_units_over_space(
     if savepath:
         fig.savefig(savepath)
     return fig, axx
+
+def plot_response_with_probe(
+    units, response, *, probes=None, probe_col="probe_name", ylim=None,
+    grid_step=500, cmap="RdBu_r", vmin=None, vmax=None,
+    label="z-score", title=None, figsize=(22, 7),
+    probe_w=1.0, heat_w=2.0, gap_w=0.7, aspect_equal=False,
+    group_regex=r"[-_]\d+$", savepath=None,
+):
+    """Per probe, two columns side by side: [probe map | units x time heatmap].
+
+    Heatmap rows are evenly spaced and sorted by depth. Dashed depth lines every
+    `grid_step` µm span the whole plot: across the probe at true depth, out from
+    the probe's side, then across the heatmap at the matching row boundary.
+    """
+    R = response.transpose("unit_id", "time")
+    t = R["time"].values
+    dt = t[1] - t[0]
+    t0, t1 = t[0], t[-1] + dt                                # `time` holds left bin edges
+    probes = list(units[probe_col].unique() if probes is None else probes)
+    n = len(probes)
+
+    if not HAVE_PROBEINTERFACE:
+        warnings.warn("probeinterface is not installed: skipping probe outlines; "
+                      "plotting unit positions only.")
+
+    layout = {name: units[(units[probe_col] == name)
+                          & units.index.isin(R["unit_id"].values)].sort_values("estimated_y")
+              for name in probes}
+
+    # ---- build probes up front, so ylim can include the full shape (tips not clipped)
+    probe_objs, x_side, yspan = {}, {}, []
+    for name, u in layout.items():
+        if len(u):
+            yspan.append(u.estimated_y.values)
+            x_side[name] = np.nanmax(u.estimated_x.values)
+        if HAVE_PROBEINTERFACE and len(u):
+            locs = u.electrodes.values[0]
+            p = Probe(ndim=2, si_units="um")
+            p.set_contacts(positions=np.c_[locs.rel_x.values, locs.rel_y.values],
+                           shapes="square", shape_params={"width": 12})
+            p.create_auto_shape()
+            probe_objs[name] = p
+            yspan.append(p.contact_positions[:, 1])
+            x_side[name] = p.contact_positions[:, 0].max()
+            contour = getattr(p, "probe_planar_contour", None)
+            if contour is not None:
+                yspan.append(contour[:, 1])
+                x_side[name] = contour[:, 0].max()
+
+    if ylim is None:
+        ys = np.concatenate(yspan)
+        pad = 0.02 * np.ptp(ys)
+        ylim = (ys.min() - pad, ys.max() + pad)
+    ylo, yhi = ylim
+    depths = np.arange(np.ceil(ylo / grid_step),
+                       np.floor(yhi / grid_step) + 1).astype(int) * grid_step
+
+    if vmax is None:
+        vmax = np.nanpercentile(np.abs(R.values), 99)
+    vmin = -vmax if vmin is None else vmin
+    norm = colors.Normalize(vmin, vmax)
+
+    # ---- columns: [probe, heat] per probe, with a gap column between pairs
+    ratios = []
+    for i in range(n):
+        ratios += [probe_w, heat_w]
+        if i < n - 1:
+            ratios += [gap_w]
+    fig = plt.figure(figsize=figsize)
+    gs = GridSpec(1, len(ratios), figure=fig, width_ratios=ratios, wspace=0.06,
+                  left=0.075, right=0.90, top=0.86, bottom=0.12)
+
+    paxes, haxes = [], []
+    for i, name in enumerate(probes):
+        u = layout[name]
+        ys = u.estimated_y.values
+        m = len(u)
+        ax_p = fig.add_subplot(gs[0, 3 * i])                 # col 1: probe map
+        ax_h = fig.add_subplot(gs[0, 3 * i + 1])             # col 2: response matrix
+
+        # --- probe map, true depth, no axes
+        if name in probe_objs:
+            plot_probe(probe_objs[name], ax=ax_p, with_contact_id=False,
+                       probe_shape_kwargs=dict(edgecolor="black", linewidth=1.5,
+                                               joinstyle="round", capstyle="round"))
+        ax_p.scatter(u.estimated_x.values, ys, s=5, c="0.25", linewidths=0, zorder=3)
+        ax_p.set_ylim(ylo, yhi)
+        if aspect_equal:
+            ax_p.set_aspect("equal")
+        ax_p.axis("off")
+        ax_p.set_title("")                                   # plot_probe sets its own title
+
+        # --- response matrix, one evenly spaced row per unit
+        if m:
+            ax_h.imshow(R.sel(unit_id=u.index.values).values, origin="lower", aspect="auto",
+                        extent=[t0, t1, 0, m], cmap=cmap, norm=norm, interpolation="nearest")
+        ax_h.set_ylim(0, max(m, 1))
+        ax_h.axvline(0, color="k", lw=0.8)
+        ax_h.set_yticks([])
+        ax_h.set_xlabel("time (s)", fontsize=8)
+        ax_h.tick_params(labelsize=8)
+        ax_h.set_title(name, fontsize=9)
+
+        # --- depth lines spanning the whole plot
+        xs = x_side.get(name, 0.0)
+        seen = set()
+        for d in depths:
+            ax_p.axhline(d, color="0.55", lw=0.7, ls=(0, (4, 3)), zorder=0)
+            row = int(np.searchsorted(ys, d)) if m else 0
+            if row in seen:
+                continue
+            seen.add(row)
+            cp = ConnectionPatch(xyA=(xs, d), coordsA=ax_p.transData,
+                                 xyB=(0.0, row), coordsB=ax_h.get_yaxis_transform(),
+                                 color="0.45", lw=0.8, ls=(0, (4, 3)), zorder=5)
+            cp.set_annotation_clip(False)
+            cp.set_clip_on(False)
+            fig.add_artist(cp)
+            ax_h.axhline(row, color="k", lw=1.6, alpha=0.25, zorder=3)
+            ax_h.axhline(row, color="w", lw=0.9, ls=(0, (4, 3)), zorder=4)
+
+        paxes.append(ax_p)
+        haxes.append(ax_h)
+
+    # ---- colorbar in its own axes, so nothing else is repositioned
+    cax = fig.add_axes([0.92, 0.30, 0.010, 0.40])
+    fig.colorbar(cm.ScalarMappable(norm=norm, cmap=cmap), cax=cax, label=label)
+    fig.canvas.draw()
+
+    # ---- single shared depth axis, far left
+    p0 = paxes[0].get_position()
+    dax = fig.add_axes([p0.x0 - 0.010, p0.y0, 0.001, p0.height])
+    dax.set_ylim(ylo, yhi)
+    dax.set_xticks([])
+    for s in ("top", "right", "bottom"):
+        dax.spines[s].set_visible(False)
+    dax.set_yticks(depths)
+    dax.tick_params(labelsize=8)
+    dax.set_ylabel("depth (µm)")
+
+    # ---- separators between probe groups
+    groups = [re.sub(group_regex, "", str(p)) for p in probes]
+    for i in range(1, n):
+        if groups[i] != groups[i - 1]:
+            xm = (haxes[i - 1].get_position().x1 + paxes[i].get_position().x0) / 2
+            fig.add_artist(Line2D([xm, xm], [0.03, 0.93], transform=fig.transFigure,
+                                  color="k", lw=1.2, ls="--"))
+
+    fig.suptitle(title or label, x=0.01, y=0.99, ha="left", va="top", fontsize=16)
+    if savepath:
+        fig.savefig(savepath)
+    return fig, paxes, haxes
