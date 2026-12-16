@@ -1,0 +1,178 @@
+import re
+import numpy as np
+import matplotlib.pyplot as plt
+from matplotlib import cm, colors
+from matplotlib.collections import EllipseCollection
+from matplotlib.lines import Line2D
+
+
+import warnings
+
+try:
+    from probeinterface import Probe
+    from probeinterface.plotting import plot_probe
+    HAVE_PROBEINTERFACE = True
+except ImportError:
+    HAVE_PROBEINTERFACE = False
+
+def dodge_x(x, y, r, center=None, half_width=None, pad=1.05):
+    """Dodge x (y fixed) to avoid overlap, staying within center ± half_width.
+    Points nearest `center` are placed first. If no clear spot exists inside the
+    window, take the in-window spot with the most clearance (overlap allowed)."""
+    x, y = np.asarray(x, float), np.asarray(y, float)
+    center = np.median(x) if center is None else center
+    lo, hi = (-np.inf, np.inf) if half_width is None else (center - half_width, center + half_width)
+    d = 2 * r * pad
+    new_x = np.empty_like(x)
+    px, py = np.empty(len(x)), np.empty(len(x))
+    n = 0
+    for k, i in enumerate(np.argsort(np.abs(x - center))):
+        x0 = np.clip(x[i], lo, hi)
+        near = np.abs(py[:n] - y[i]) < d
+        if not near.any():
+            new_x[i] = x0
+        else:
+            xj, dy = px[:n][near], y[i] - py[:n][near]
+            off = np.sqrt(d**2 - dy**2)
+            cand = np.concatenate([[x0], xj + off, xj - off] if k % 2 else
+                                  [[x0], xj - off, xj + off])
+            cand = cand[(cand >= lo) & (cand <= hi)]
+            if np.isfinite(lo):
+                cand = np.concatenate([cand, [lo, hi]])          # window edges as fallback spots
+            dist = np.sqrt((cand[:, None] - xj[None, :])**2 + dy[None, :]**2)
+            clear = (dist >= d - 1e-9).all(1)
+            if clear.any():                                       # a non-overlapping spot exists
+                c = cand[clear]
+                new_x[i] = c[np.argmin(np.abs(c - x0))]
+            else:                                                 # crowded: maximize clearance
+                clearance = dist.min(1)
+                best = clearance >= clearance.max() - 1e-9
+                c = cand[best]
+                new_x[i] = c[np.argmin(np.abs(c - x0))]
+        px[n], py[n] = new_x[i], y[i]
+        n += 1
+    return new_x
+
+
+def plot_units_over_space(
+    units, value, *, probes=None, probe_col="probe_name",
+    cmap=None, vmin=None, vmax=None, label=None, title=None,
+    r=25, half_width=100, grid_step=500, figsize=(20, 6.5),
+    group_regex=r"[-_]\d+$", savepath=None,
+):
+    """Plot a per-unit scalar at each unit's estimated (x, y) position, one panel per probe.
+
+    units : DataFrame with `probe_col`, `electrodes`, `estimated_x`, `estimated_y`
+    value : column name in `units`, or an array/Series aligned to `units`
+    probes: probe names to plot, in order (default: units[probe_col].unique())
+    vmin/vmax/cmap: color scale; if None, chosen from the data (0..99th pct for
+            non-negative values, symmetric around 0 with a diverging map otherwise)
+    group_regex: trailing part of the name stripped to group shanks, e.g. "XXXX-1" -> "XXXX"
+    """
+    # ---- values
+    if isinstance(value, str):
+        vals_all = units[value].to_numpy(float)
+        label = label or value
+    else:
+        vals_all = np.asarray(value, float)
+        label = label or "value"
+        assert len(vals_all) == len(units), "`value` must have one entry per row of `units`"
+    units = units.assign(_val=vals_all)
+    probes = list(units[probe_col].unique() if probes is None else probes)
+
+    # ---- color scale, shared across probes
+    finite = vals_all[np.isfinite(vals_all)]
+    if vmin is None and vmax is None:
+        if finite.min() < 0 < finite.max():
+            vmax = np.percentile(np.abs(finite), 99); vmin = -vmax
+            cmap = cmap or "RdBu_r"
+        else:
+            vmin, vmax = 0, np.percentile(finite, 99)
+    else:
+        vmin = np.min(finite) if vmin is None else vmin
+        vmax = np.max(finite) if vmax is None else vmax
+    cmap = cmap or "viridis"
+    norm = colors.Normalize(vmin, vmax)
+
+    # ---- plot each probe
+    fig, axx = plt.subplots(ncols=len(probes), figsize=figsize, squeeze=False)
+    axx = axx[0]
+
+    if not HAVE_PROBEINTERFACE:
+        warnings.warn("probeinterface is not installed: skipping probe outlines; "
+                      "plotting unit positions only.")
+    
+    for ax, name in zip(axx, probes):
+        u = units[units[probe_col] == name]
+        if HAVE_PROBEINTERFACE:
+            locs = u.electrodes.values[0]
+            probe = Probe(ndim=2, si_units="um")
+            probe.set_contacts(positions=np.c_[locs.rel_x.values, locs.rel_y.values],
+                               shapes="square", shape_params={"width": 12})
+            probe.create_auto_shape()
+            plot_probe(probe, ax=ax, with_contact_id=False,
+                       probe_shape_kwargs=dict(edgecolor="black", linewidth=2,
+                                               joinstyle="round", capstyle="round"))
+
+        xs, ys, vals = u.estimated_x.values, u.estimated_y.values, u._val.values
+        xs_d = dodge_x(xs, ys, r, half_width=half_width)
+        ok = np.isfinite(vals)
+
+        if (~ok).any():                                   # units with no value: light gray, underneath
+            ax.add_collection(EllipseCollection(
+                widths=2*r, heights=2*r, angles=0, units="xy",
+                offsets=np.c_[xs_d[~ok], ys[~ok]], offset_transform=ax.transData,
+                facecolors="0.85", edgecolors="k", linewidths=0.3, zorder=2))
+
+        o = np.argsort(vals[ok])                          # highest value drawn last (on top)
+        ax.add_collection(EllipseCollection(
+            widths=2*r, heights=2*r, angles=0, units="xy",
+            offsets=np.c_[xs_d[ok][o], ys[ok][o]], offset_transform=ax.transData,
+            array=vals[ok][o], cmap=cmap, norm=norm,
+            edgecolors="k", linewidths=0.3, zorder=3))
+        
+        if HAVE_PROBEINTERFACE:
+            lo, hi = ax.get_xlim()
+            ax.set_xlim(min(lo, xs_d.min() - r) - 50, max(hi, xs_d.max() + r) + 50)
+        else:                                            # no probe drawn, so take limits from the units
+            ax.set_xlim(xs_d.min() - r - 50, xs_d.max() + r + 50)
+            ax.set_ylim(ys.min() - r - 50, ys.max() + r + 50)
+
+        ax.set_aspect("equal")
+        ax.axis("off")
+
+    # ---- identical scale on every probe, so the grid is valid across the figure
+    W = max(np.diff(a.get_xlim())[0] for a in axx)
+    for a in axx:
+        xc = np.mean(a.get_xlim()); a.set_xlim(xc - W/2, xc + W/2)
+    ylo = min(a.get_ylim()[0] for a in axx); yhi = max(a.get_ylim()[1] for a in axx)
+    for a in axx:
+        a.set_ylim(ylo, yhi)
+
+    fig.subplots_adjust(left=0.07, top=0.85)
+    fig.colorbar(cm.ScalarMappable(norm=norm, cmap=cmap), ax=axx.tolist(), shrink=0.6, label=label)
+    fig.canvas.draw()                                     # finalize layout before reading positions
+    for a, name in zip(axx, probes):
+        a.set_title(name, rotation=90, va="bottom")
+
+    # ---- background y-grid across the whole figure
+    pos = [a.get_position() for a in axx]
+    x0, x1 = min(p.x0 for p in pos), max(p.x1 for p in pos)
+    bg = fig.add_axes([x0, pos[0].y0, x1 - x0, pos[0].height], zorder=-1)
+    bg.set_xlim(0, 1); bg.set_ylim(ylo, yhi); bg.axis("off")
+    for y in np.arange(np.ceil(ylo / grid_step), np.floor(yhi / grid_step) + 1).astype(int) * grid_step:
+        bg.axhline(y, color="0.85", lw=0.8, zorder=0)
+        bg.text(-0.005, y, f"{y} µm", ha="right", va="center", fontsize=8, color="0.45")
+
+    # ---- separators between probe groups
+    groups = [re.sub(group_regex, "", str(p)) for p in probes]
+    for i in range(1, len(groups)):
+        if groups[i] != groups[i - 1]:
+            xm = (pos[i - 1].x1 + pos[i].x0) / 2
+            fig.add_artist(Line2D([xm, xm], [0.02, 0.98], transform=fig.transFigure,
+                                  color="k", lw=1.2, ls="--"))
+
+    fig.suptitle(title or label, x=0.01, y=0.99, ha="left", va="top", fontsize=16)
+    if savepath:
+        fig.savefig(savepath)
+    return fig, axx
