@@ -1,0 +1,331 @@
+import re
+import numpy as np
+import matplotlib.pyplot as plt
+from matplotlib import cm, colors
+from matplotlib.collections import EllipseCollection
+from matplotlib.lines import Line2D
+from matplotlib.gridspec import GridSpec
+
+
+import warnings
+
+try:
+    from probeinterface import Probe
+    from probeinterface.plotting import plot_probe
+    HAVE_PROBEINTERFACE = True
+except ImportError:
+    HAVE_PROBEINTERFACE = False
+
+def dodge_x(x, y, r, center=None, half_width=None, pad=1.05):
+    """Dodge x (y fixed) to avoid overlap, staying within center ± half_width.
+    Points nearest `center` are placed first. If no clear spot exists inside the
+    window, take the in-window spot with the most clearance (overlap allowed)."""
+    x, y = np.asarray(x, float), np.asarray(y, float)
+    center = np.median(x) if center is None else center
+    lo, hi = (-np.inf, np.inf) if half_width is None else (center - half_width, center + half_width)
+    d = 2 * r * pad
+    new_x = np.empty_like(x)
+    px, py = np.empty(len(x)), np.empty(len(x))
+    n = 0
+    for k, i in enumerate(np.argsort(np.abs(x - center))):
+        x0 = np.clip(x[i], lo, hi)
+        near = np.abs(py[:n] - y[i]) < d
+        if not near.any():
+            new_x[i] = x0
+        else:
+            xj, dy = px[:n][near], y[i] - py[:n][near]
+            off = np.sqrt(d**2 - dy**2)
+            cand = np.concatenate([[x0], xj + off, xj - off] if k % 2 else
+                                  [[x0], xj - off, xj + off])
+            cand = cand[(cand >= lo) & (cand <= hi)]
+            if np.isfinite(lo):
+                cand = np.concatenate([cand, [lo, hi]])          # window edges as fallback spots
+            dist = np.sqrt((cand[:, None] - xj[None, :])**2 + dy[None, :]**2)
+            clear = (dist >= d - 1e-9).all(1)
+            if clear.any():                                       # a non-overlapping spot exists
+                c = cand[clear]
+                new_x[i] = c[np.argmin(np.abs(c - x0))]
+            else:                                                 # crowded: maximize clearance
+                clearance = dist.min(1)
+                best = clearance >= clearance.max() - 1e-9
+                c = cand[best]
+                new_x[i] = c[np.argmin(np.abs(c - x0))]
+        px[n], py[n] = new_x[i], y[i]
+        n += 1
+    return new_x
+
+
+def plot_units_over_space(
+    units, value, *, probes=None, probe_col="probe_name",
+    cmap=None, vmin=None, vmax=None, label=None, title=None,
+    r=25, half_width=100, grid_step=500, figsize=(20, 6.5),
+    group_regex=r"[-_]\d+$", savepath=None,
+):
+    """Plot a per-unit scalar at each unit's estimated (x, y) position, one panel per probe.
+
+    units : DataFrame with `probe_col`, `electrodes`, `estimated_x`, `estimated_y`
+    value : column name in `units`, or an array/Series aligned to `units`
+    probes: probe names to plot, in order (default: units[probe_col].unique())
+    vmin/vmax/cmap: color scale; if None, chosen from the data (0..99th pct for
+            non-negative values, symmetric around 0 with a diverging map otherwise)
+    group_regex: trailing part of the name stripped to group shanks, e.g. "XXXX-1" -> "XXXX"
+    """
+    # ---- values
+    if isinstance(value, str):
+        vals_all = units[value].to_numpy(float)
+        label = label or value
+    else:
+        vals_all = np.asarray(value, float)
+        label = label or "value"
+        assert len(vals_all) == len(units), "`value` must have one entry per row of `units`"
+    units = units.assign(_val=vals_all)
+    probes = list(units[probe_col].unique() if probes is None else probes)
+
+    # ---- color scale, shared across probes
+    finite = vals_all[np.isfinite(vals_all)]
+    if vmin is None and vmax is None:
+        if finite.min() < 0 < finite.max():
+            vmax = np.percentile(np.abs(finite), 99); vmin = -vmax
+            cmap = cmap or "RdBu_r"
+        else:
+            vmin, vmax = 0, np.percentile(finite, 99)
+    else:
+        vmin = np.min(finite) if vmin is None else vmin
+        vmax = np.max(finite) if vmax is None else vmax
+    cmap = cmap or "viridis"
+    norm = colors.Normalize(vmin, vmax)
+
+    # ---- plot each probe
+    fig, axx = plt.subplots(ncols=len(probes), figsize=figsize, squeeze=False)
+    axx = axx[0]
+
+    if not HAVE_PROBEINTERFACE:
+        warnings.warn("probeinterface is not installed: skipping probe outlines; "
+                      "plotting unit positions only.")
+    
+    for ax, name in zip(axx, probes):
+        u = units[units[probe_col] == name]
+        if HAVE_PROBEINTERFACE:
+            locs = u.electrodes.values[0]
+            probe = Probe(ndim=2, si_units="um")
+            probe.set_contacts(positions=np.c_[locs.rel_x.values, locs.rel_y.values],
+                               shapes="square", shape_params={"width": 12})
+            probe.create_auto_shape()
+            plot_probe(probe, ax=ax, with_contact_id=False,
+                       probe_shape_kwargs=dict(edgecolor="black", linewidth=2,
+                                               joinstyle="round", capstyle="round"))
+
+        xs, ys, vals = u.estimated_x.values, u.estimated_y.values, u._val.values
+        xs_d = dodge_x(xs, ys, r, half_width=half_width)
+        ok = np.isfinite(vals)
+
+        if (~ok).any():                                   # units with no value: light gray, underneath
+            ax.add_collection(EllipseCollection(
+                widths=2*r, heights=2*r, angles=0, units="xy",
+                offsets=np.c_[xs_d[~ok], ys[~ok]], offset_transform=ax.transData,
+                facecolors="0.85", edgecolors="k", linewidths=0.3, zorder=2))
+
+        o = np.argsort(vals[ok])                          # highest value drawn last (on top)
+        ax.add_collection(EllipseCollection(
+            widths=2*r, heights=2*r, angles=0, units="xy",
+            offsets=np.c_[xs_d[ok][o], ys[ok][o]], offset_transform=ax.transData,
+            array=vals[ok][o], cmap=cmap, norm=norm,
+            edgecolors="k", linewidths=0.3, zorder=3))
+        
+        if HAVE_PROBEINTERFACE:
+            lo, hi = ax.get_xlim()
+            ax.set_xlim(min(lo, xs_d.min() - r) - 50, max(hi, xs_d.max() + r) + 50)
+        else:                                            # no probe drawn, so take limits from the units
+            ax.set_xlim(xs_d.min() - r - 50, xs_d.max() + r + 50)
+            ax.set_ylim(ys.min() - r - 50, ys.max() + r + 50)
+
+        ax.set_aspect("equal")
+        ax.axis("off")
+
+    # ---- identical scale on every probe, so the grid is valid across the figure
+    W = max(np.diff(a.get_xlim())[0] for a in axx)
+    for a in axx:
+        xc = np.mean(a.get_xlim()); a.set_xlim(xc - W/2, xc + W/2)
+    ylo = min(a.get_ylim()[0] for a in axx); yhi = max(a.get_ylim()[1] for a in axx)
+    for a in axx:
+        a.set_ylim(ylo, yhi)
+
+    fig.subplots_adjust(left=0.07, top=0.85)
+    fig.colorbar(cm.ScalarMappable(norm=norm, cmap=cmap), ax=axx.tolist(), shrink=0.6, label=label)
+    fig.canvas.draw()                                     # finalize layout before reading positions
+    for a, name in zip(axx, probes):
+        a.set_title(name, rotation=90, va="bottom")
+
+    # ---- background y-grid across the whole figure
+    pos = [a.get_position() for a in axx]
+    x0, x1 = min(p.x0 for p in pos), max(p.x1 for p in pos)
+    bg = fig.add_axes([x0, pos[0].y0, x1 - x0, pos[0].height], zorder=-1)
+    bg.set_xlim(0, 1); bg.set_ylim(ylo, yhi); bg.axis("off")
+    for y in np.arange(np.ceil(ylo / grid_step), np.floor(yhi / grid_step) + 1).astype(int) * grid_step:
+        bg.axhline(y, color="0.85", lw=0.8, zorder=0)
+        bg.text(-0.005, y, f"{y} µm", ha="right", va="center", fontsize=8, color="0.45")
+
+    # ---- separators between probe groups
+    groups = [re.sub(group_regex, "", str(p)) for p in probes]
+    for i in range(1, len(groups)):
+        if groups[i] != groups[i - 1]:
+            xm = (pos[i - 1].x1 + pos[i].x0) / 2
+            fig.add_artist(Line2D([xm, xm], [0.02, 0.98], transform=fig.transFigure,
+                                  color="k", lw=1.2, ls="--"))
+
+    fig.suptitle(title or label, x=0.01, y=0.99, ha="left", va="top", fontsize=16)
+    if savepath:
+        fig.savefig(savepath)
+    return fig, axx
+
+def plot_response_with_probe(
+    units, response, *, probes=None, probe_col="probe_name", ylim=None,
+    grid_step=500, cmap="RdBu_r", vmin=None, vmax=None,
+    label="z-score", title=None, figsize=(22, 7),
+    probe_w=1.0, heat_w=2.0, gap_w=0.7, aspect_equal=False,
+    group_regex=r"[-_]\d+$", savepath=None,
+):
+    """Per probe, two columns side by side: [probe map | units x time heatmap].
+
+    Heatmap rows are evenly spaced and sorted by depth. Dashed depth lines every
+    `grid_step` µm span the whole plot: across the probe at true depth, out from
+    the probe's side, then across the heatmap at the matching row boundary.
+    """
+    R = response.transpose("unit_id", "time")
+    t = R["time"].values
+    dt = t[1] - t[0]
+    t0, t1 = t[0], t[-1] + dt                                # `time` holds left bin edges
+    probes = list(units[probe_col].unique() if probes is None else probes)
+    n = len(probes)
+
+    if not HAVE_PROBEINTERFACE:
+        warnings.warn("probeinterface is not installed: skipping probe outlines; "
+                      "plotting unit positions only.")
+
+    layout = {name: units[(units[probe_col] == name)
+                          & units.index.isin(R["unit_id"].values)].sort_values("estimated_y")
+              for name in probes}
+
+    # ---- build probes up front, so ylim can include the full shape (tips not clipped)
+    probe_objs, x_side, yspan = {}, {}, []
+    for name, u in layout.items():
+        if len(u):
+            yspan.append(u.estimated_y.values)
+            x_side[name] = np.nanmax(u.estimated_x.values)
+        if HAVE_PROBEINTERFACE and len(u):
+            locs = u.electrodes.values[0]
+            p = Probe(ndim=2, si_units="um")
+            p.set_contacts(positions=np.c_[locs.rel_x.values, locs.rel_y.values],
+                           shapes="square", shape_params={"width": 12})
+            p.create_auto_shape()
+            probe_objs[name] = p
+            yspan.append(p.contact_positions[:, 1])
+            x_side[name] = p.contact_positions[:, 0].max()
+            contour = getattr(p, "probe_planar_contour", None)
+            if contour is not None:
+                yspan.append(contour[:, 1])
+                x_side[name] = contour[:, 0].max()
+
+    if ylim is None:
+        ys = np.concatenate(yspan)
+        pad = 0.02 * np.ptp(ys)
+        ylim = (ys.min() - pad, ys.max() + pad)
+    ylo, yhi = ylim
+    depths = np.arange(np.ceil(ylo / grid_step),
+                       np.floor(yhi / grid_step) + 1).astype(int) * grid_step
+
+    if vmax is None:
+        vmax = np.nanpercentile(np.abs(R.values), 99)
+    vmin = -vmax if vmin is None else vmin
+    norm = colors.Normalize(vmin, vmax)
+
+    # ---- columns: [probe, heat] per probe, with a gap column between pairs
+    ratios = []
+    for i in range(n):
+        ratios += [probe_w, heat_w]
+        if i < n - 1:
+            ratios += [gap_w]
+    fig = plt.figure(figsize=figsize)
+    gs = GridSpec(1, len(ratios), figure=fig, width_ratios=ratios, wspace=0.06,
+                  left=0.075, right=0.90, top=0.86, bottom=0.12)
+
+    paxes, haxes = [], []
+    for i, name in enumerate(probes):
+        u = layout[name]
+        ys = u.estimated_y.values
+        m = len(u)
+        ax_p = fig.add_subplot(gs[0, 3 * i])                 # col 1: probe map
+        ax_h = fig.add_subplot(gs[0, 3 * i + 1])             # col 2: response matrix
+
+        # --- probe map, true depth, no axes
+        if name in probe_objs:
+            plot_probe(probe_objs[name], ax=ax_p, with_contact_id=False,
+                       probe_shape_kwargs=dict(edgecolor="black", linewidth=1.5,
+                                               joinstyle="round", capstyle="round"))
+        ax_p.scatter(u.estimated_x.values, ys, s=5, c="0.25", linewidths=0, zorder=3)
+        ax_p.set_ylim(ylo, yhi)
+        if aspect_equal:
+            ax_p.set_aspect("equal")
+        ax_p.axis("off")
+        ax_p.set_title("")                                   # plot_probe sets its own title
+
+        # --- response matrix, one evenly spaced row per unit
+        if m:
+            ax_h.imshow(R.sel(unit_id=u.index.values).values, origin="lower", aspect="auto",
+                        extent=[t0, t1, 0, m], cmap=cmap, norm=norm, interpolation="nearest")
+        ax_h.set_ylim(0, max(m, 1))
+        ax_h.axvline(0, color="k", lw=0.8)
+        ax_h.set_yticks([])
+        ax_h.set_xlabel("time (s)", fontsize=8)
+        ax_h.tick_params(labelsize=8)
+        ax_h.set_title(name, fontsize=9)
+
+        # --- depth lines spanning the whole plot
+        xs = x_side.get(name, 0.0)
+        seen = set()
+        for d in depths:
+            ax_p.axhline(d, color="0.55", lw=0.7, ls=(0, (4, 3)), zorder=0)
+            row = int(np.searchsorted(ys, d)) if m else 0
+            if row in seen:
+                continue
+            seen.add(row)
+            cp = ConnectionPatch(xyA=(xs, d), coordsA=ax_p.transData,
+                                 xyB=(0.0, row), coordsB=ax_h.get_yaxis_transform(),
+                                 color="0.45", lw=0.8, ls=(0, (4, 3)), zorder=5)
+            cp.set_annotation_clip(False)
+            cp.set_clip_on(False)
+            fig.add_artist(cp)
+            ax_h.axhline(row, color="k", lw=1.6, alpha=0.25, zorder=3)
+            ax_h.axhline(row, color="w", lw=0.9, ls=(0, (4, 3)), zorder=4)
+
+        paxes.append(ax_p)
+        haxes.append(ax_h)
+
+    # ---- colorbar in its own axes, so nothing else is repositioned
+    cax = fig.add_axes([0.92, 0.30, 0.010, 0.40])
+    fig.colorbar(cm.ScalarMappable(norm=norm, cmap=cmap), cax=cax, label=label)
+    fig.canvas.draw()
+
+    # ---- single shared depth axis, far left
+    p0 = paxes[0].get_position()
+    dax = fig.add_axes([p0.x0 - 0.010, p0.y0, 0.001, p0.height])
+    dax.set_ylim(ylo, yhi)
+    dax.set_xticks([])
+    for s in ("top", "right", "bottom"):
+        dax.spines[s].set_visible(False)
+    dax.set_yticks(depths)
+    dax.tick_params(labelsize=8)
+    dax.set_ylabel("depth (µm)")
+
+    # ---- separators between probe groups
+    groups = [re.sub(group_regex, "", str(p)) for p in probes]
+    for i in range(1, n):
+        if groups[i] != groups[i - 1]:
+            xm = (haxes[i - 1].get_position().x1 + paxes[i].get_position().x0) / 2
+            fig.add_artist(Line2D([xm, xm], [0.03, 0.93], transform=fig.transFigure,
+                                  color="k", lw=1.2, ls="--"))
+
+    fig.suptitle(title or label, x=0.01, y=0.99, ha="left", va="top", fontsize=16)
+    if savepath:
+        fig.savefig(savepath)
+    return fig, paxes, haxes
